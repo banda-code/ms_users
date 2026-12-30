@@ -41,3 +41,4 @@ openpyxl>=3.1
 
 # Para generación de PDFs
 reportlab>=4.0
+redis==7.4.1

@@ -15,6 +15,12 @@ from rest_framework.permissions import IsAuthenticated, AllowAny
 from rest_framework import request, status
 from rest_framework_simplejwt.tokens import RefreshToken
 from django.contrib.auth import authenticate
+from .login_throttle import (
+    evaluar_login,
+    registrar_fallo,
+    limpiar_fallos,
+)
+from .email_service import enviar_correo_activacion
 from django.core.mail import send_mail
 from django.conf import settings
 from .models import User
@@ -111,48 +117,116 @@ class RegisterView(APIView):
                     status=status.HTTP_400_BAD_REQUEST
                 )
 
-        if User.objects.filter(email=data['email']).exists():
+        from django.core.exceptions import ValidationError
+        from django.core.validators import validate_email
+        from django.db.models.functions import Lower, Trim
+        from django.db import IntegrityError
+
+        correo_original = data.get("email")
+
+        if not isinstance(correo_original, str):
+            return Response(
+                {"error": "Revisa tu correo electrónico."},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        correo = correo_original.strip().lower()
+
+        if len(correo) > 254:
+            return Response(
+                {"error": "Revisa tu correo electrónico."},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        try:
+            validate_email(correo)
+        except ValidationError:
+            return Response(
+                {"error": "Revisa tu correo electrónico."},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        if "." not in correo.rsplit("@", 1)[-1]:
+            return Response(
+                {"error": "Revisa tu correo electrónico."},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        if User.objects.annotate(
+            correo_normalizado=Lower(Trim("email"))
+        ).filter(correo_normalizado=correo).exists():
             return Response(
                 {'error': 'El email ya está registrado'},
                 status=status.HTTP_400_BAD_REQUEST
             )
 
-        user = User.objects.create_user(
-            data['email'],
-            data['email'],
-            data['password'],
-            first_name  = data.get('first_name', ''),
-            last_name   = data.get('last_name',  ''),
-            ci          = data.get('ci',          ''),
-            phone       = data.get('phone',       ''),
-            role        = 'citizen',
-            is_active   = False,
-            is_verified = False,
-        )
+        try:
+            user = User.objects.create_user(
+                correo,
+                correo,
+                data['password'],
+                first_name  = data.get('first_name', ''),
+                last_name   = data.get('last_name',  ''),
+                ci          = data.get('ci',          ''),
+                phone       = data.get('phone',       ''),
+                role        = 'citizen',
+                is_active   = False,
+                is_verified = False,
+            )
+        except IntegrityError:
+            return Response(
+                {"error": "El email ya está registrado"},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
         # ✅ Marca profile_completed si tiene los datos necesarios
         if user.first_name and user.last_name and user.ci:
             user.profile_completed = True
             user.save()
 
+        from django.utils import timezone
+
         token = secrets.token_urlsafe(32)
         user.activation_token = token
-        user.save()
+        user.activation_token_created_at = timezone.now()
+        user.save(update_fields=[
+            "activation_token",
+            "activation_token_created_at",
+        ])
 
-        url_activacion = f"{settings.FRONTEND_URL}/activar/{token}"
+        url_activacion = (
+            settings.FRONTEND_URL.rstrip("/")
+            + "/activar/"
+            + token
+        )
+
         try:
-            send_mail(
-                subject      = "Activa tu cuenta",
-                message      = f"Hola {user.first_name},\n\nActiva tu cuenta aquí:\n{url_activacion}",
-                from_email   = settings.DEFAULT_FROM_EMAIL,
-                recipient_list = [user.email],
-                fail_silently  = False,
+            enviados = enviar_correo_activacion(
+                usuario=user,
+                enlace=url_activacion,
             )
-        except Exception as e:
-            import sys
-            user.delete()
+
+            if enviados != 1:
+                raise RuntimeError("SMTP_NOT_ACCEPTED")
+
+        except Exception as exc:
+            import logging
+
+            logging.getLogger(__name__).error(
+                "REGISTER_ACTIVATION_EMAIL_FAILED type=%s",
+                type(exc).__name__
+            )
+
             return Response(
-                {'error': f'No se pudo enviar el email: {str(e)}'},
-                status=status.HTTP_500_INTERNAL_SERVER_ERROR
+                {
+                    "code": "ACTIVATION_EMAIL_PENDING",
+                    "message": (
+                        "Cuenta creada, pero no fue posible enviar "
+                        "el correo de activación. "
+                        "Podrás solicitar un nuevo enlace."
+                    )
+                },
+                status=status.HTTP_202_ACCEPTED
             )
 
         return Response(
@@ -175,13 +249,61 @@ class LoginView(APIView):
                 status=status.HTTP_400_BAD_REQUEST
             )
 
+        if not isinstance(email, str) or not isinstance(password, str):
+            return Response(
+                {'error': 'Email y password son requeridos'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        permitido, espera = evaluar_login(email)
+
+        if not permitido:
+            respuesta = Response(
+                {
+                    'error': 'Demasiados intentos. Intenta nuevamente más tarde.',
+                    'code': 'LOGIN_RATE_LIMITED',
+                },
+                status=status.HTTP_429_TOO_MANY_REQUESTS
+            )
+            respuesta['Retry-After'] = str(espera)
+            return respuesta
+
         user = authenticate(request, username=email, password=password)
 
         if not user:
+            # Django rechaza cuentas inactivas en authenticate().
+            # Solo revelar el estado cuando la contraseña sea correcta.
+            candidato = User.objects.filter(email__iexact=email).first()
+
+            if (
+                candidato is not None
+                and not candidato.is_active
+                and candidato.check_password(password)
+            ):
+                if not candidato.is_verified:
+                    return Response(
+                        {
+                            'error': 'Tu cuenta está pendiente de activación. Revisa tu correo electrónico.',
+                            'code': 'ACCOUNT_NOT_ACTIVATED'
+                        },
+                        status=status.HTTP_403_FORBIDDEN
+                    )
+
+                return Response(
+                    {
+                        'error': 'Tu cuenta está desactivada. Contacta al administrador.',
+                        'code': 'ACCOUNT_DISABLED'
+                    },
+                    status=status.HTTP_403_FORBIDDEN
+                )
+
+            registrar_fallo(email)
             return Response(
                 {'error': 'Credenciales incorrectas'},
                 status=status.HTTP_401_UNAUTHORIZED
             )
+
+        limpiar_fallos(email)
 
         if not user.is_active:
             return Response(
@@ -465,7 +587,35 @@ class CrearUsuarioStaffAdminView(APIView):
                     status=status.HTTP_400_BAD_REQUEST
                 )
 
-        if User.objects.filter(email=data['email']).exists():
+        from django.core.validators import validate_email
+        from django.core.exceptions import ValidationError
+        from django.db.models.functions import Lower, Trim
+
+        correo_original = data.get("email")
+
+        if not isinstance(correo_original, str):
+            return Response(
+                {"error": "Revisa tu correo electrónico."},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        correo = correo_original.strip().lower()
+
+        try:
+            validate_email(correo)
+
+            if len(correo) > 254 or "." not in correo.rsplit("@", 1)[-1]:
+                raise ValidationError("Correo inválido")
+
+        except ValidationError:
+            return Response(
+                {"error": "Revisa tu correo electrónico."},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        if User.objects.annotate(
+            correo_normalizado=Lower(Trim("email"))
+        ).filter(correo_normalizado=correo).exists():
             return Response(
                 {'error': 'El email ya está registrado'},
                 status=status.HTTP_400_BAD_REQUEST
@@ -481,7 +631,7 @@ class CrearUsuarioStaffAdminView(APIView):
             )
 
         user = User.objects.create_user(
-            email       = data['email'],
+            email       = correo,
             username    = data['username'],
             password    = data['password'],
             first_name  = data.get('first_name', ''),
@@ -541,20 +691,73 @@ class ActivarCuentaView(APIView):
     permission_classes = [AllowAny]
 
     def get(self, request, token):
-        try:
-            user = User.objects.get(activation_token=token)
-        except User.DoesNotExist:
-            return Response(
-                {'error': 'Token inválido o expirado'},
-                status=status.HTTP_400_BAD_REQUEST
+        from datetime import timedelta
+        from django.db import transaction
+        from django.utils import timezone
+
+        mensaje_invalido = {
+            "error": (
+                "Este enlace ya fue usado, ha expirado o no es válido. "
+                "Si ya activaste tu cuenta, inicia sesión. "
+                "De lo contrario, solicita uno nuevo."
+            ),
+            "code": "ACTIVATION_LINK_INVALID",
+        }
+
+        with transaction.atomic():
+            try:
+                user = (
+                    User.objects.select_for_update()
+                    .get(activation_token=token)
+                )
+            except User.DoesNotExist:
+                return Response(
+                    mensaje_invalido,
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+
+            if user.is_active or user.is_verified:
+                return Response(
+                    mensaje_invalido,
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+
+            fecha = user.activation_token_created_at
+
+            if (
+                fecha is None
+                or timezone.now() > fecha + timedelta(hours=48)
+            ):
+                user.activation_token = None
+                user.activation_token_created_at = None
+                user.save(update_fields=[
+                    "activation_token",
+                    "activation_token_created_at",
+                ])
+
+                return Response(
+                    mensaje_invalido,
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+
+            user.is_active = True
+            user.is_verified = True
+            user.activation_token = None
+            user.activation_token_created_at = None
+
+            user.save(update_fields=[
+                "is_active",
+                "is_verified",
+                "activation_token",
+                "activation_token_created_at",
+            ])
+
+        return Response({
+            "message": (
+                "Cuenta activada correctamente. "
+                "Ya puedes iniciar sesión."
             )
-
-        user.is_active        = True
-        user.is_verified      = True
-        user.activation_token = None
-        user.save()
-
-        return Response({'message': 'Cuenta activada correctamente. Ya puedes iniciar sesión.'})
+        })
 
 
 class SolicitarResetPasswordView(APIView):
@@ -568,29 +771,121 @@ class SolicitarResetPasswordView(APIView):
                 status=status.HTTP_400_BAD_REQUEST
             )
 
-        try:
-            user = User.objects.get(email=email)
-        except User.DoesNotExist:
-            return Response({'message': 'Si el email existe, recibirás un enlace.'})
+        from django.core.validators import validate_email
+        from django.core.exceptions import ValidationError
+        from django.db.models.functions import Lower, Trim
+        import logging
 
-        token          = secrets.token_urlsafe(32)
+        if not isinstance(email, str) or len(email) > 254:
+            return Response(
+                {"error": "Revisa tu correo electrónico."},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        correo = email.strip().lower()
+
+        try:
+            validate_email(correo)
+            if "." not in correo.rsplit("@", 1)[-1]:
+                raise ValidationError("Dominio incompleto")
+        except ValidationError:
+            return Response(
+                {"error": "Revisa tu correo electrónico."},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        import hashlib
+        import hmac
+        from redis.exceptions import RedisError
+        from .activation_resend import LIMITE_LUA
+        from .login_throttle import cliente_redis
+
+        huella = hmac.new(
+            settings.SECRET_KEY.encode("utf-8"),
+            correo.encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+
+        prefijo = "pagos:reset:v1:" + huella
+
+        try:
+            permitido, espera = cliente_redis().eval(
+                LIMITE_LUA,
+                2,
+                prefijo + ":cooldown",
+                prefijo + ":hora",
+            )
+        except (RedisError, OSError, KeyError):
+            import logging
+            logging.getLogger(__name__).exception(
+                "PASSWORD_RESET_REDIS_UNAVAILABLE"
+            )
+            return Response(
+                {"error": "Servicio temporalmente no disponible."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE
+            )
+
+        if int(permitido) != 1:
+            respuesta = Response(
+                {"error": "Demasiadas solicitudes. Intenta más tarde."},
+                status=status.HTTP_429_TOO_MANY_REQUESTS
+            )
+            respuesta["Retry-After"] = str(max(int(espera), 1))
+            return respuesta
+
+        coincidencias = list(
+            User.objects.annotate(
+                correo_normalizado=Lower(Trim("email"))
+            ).filter(
+                correo_normalizado=correo
+            ).order_by("pk")[:2]
+        )
+
+        if len(coincidencias) != 1:
+            if len(coincidencias) > 1:
+                logging.getLogger(__name__).warning(
+                    "PASSWORD_RESET_AMBIGUOUS_ACCOUNT"
+                )
+
+            return Response({
+                "message": "Si el email existe, recibirás un enlace."
+            })
+
+        user = coincidencias[0]
+
+        from django.utils import timezone
+
+        token = secrets.token_urlsafe(32)
         user.reset_token = token
-        user.save()
+        user.reset_token_created_at = timezone.now()
+        user.save(update_fields=[
+            "reset_token",
+            "reset_token_created_at",
+        ])
 
         url_reset = f"{settings.FRONTEND_URL}/reset-password/{token}"
         try:
-            send_mail(
+            enviados = send_mail(
                 subject        = "Recuperar contraseña",
                 message        = f"Hola {user.first_name},\n\nRecupera tu contraseña aquí:\n{url_reset}",
                 from_email     = settings.DEFAULT_FROM_EMAIL,
                 recipient_list = [user.email],
                 fail_silently  = False,
             )
-        except Exception as e:
-            return Response(
-                {'error': f'No se pudo enviar el email: {str(e)}'},
-                status=status.HTTP_500_INTERNAL_SERVER_ERROR
+            if enviados != 1:
+                raise RuntimeError("SMTP_NOT_ACCEPTED")
+
+        except Exception as exc:
+            import logging
+
+            logging.getLogger(__name__).error(
+                "PASSWORD_RESET_EMAIL_FAILED type=%s",
+                type(exc).__name__
             )
+
+            return Response({
+                "message": "Si el email existe, recibirás un enlace."
+            })
 
         return Response({'message': 'Si el email existe, recibirás un enlace.'})
 
@@ -614,19 +909,50 @@ class ResetPasswordView(APIView):
                 status=status.HTTP_400_BAD_REQUEST
             )
 
-        try:
-            user = User.objects.get(reset_token=token)
-        except User.DoesNotExist:
-            return Response(
-                {'error': 'Token inválido o expirado'},
-                status=status.HTTP_400_BAD_REQUEST
-            )
+        from django.db import transaction
 
-        user.set_password(new_password)
-        user.reset_token = None
-        user.save()
+        with transaction.atomic():
+            try:
+                user = User.objects.select_for_update().get(reset_token=token)
+            except User.DoesNotExist:
+                return Response(
+                    {'error': 'Token inválido o expirado'},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
 
-        return Response({'message': 'Contraseña actualizada correctamente.'})
+            from datetime import timedelta
+            from django.utils import timezone
+
+            fecha_token = user.reset_token_created_at
+            ahora = timezone.now()
+
+            if (
+                fecha_token is None
+                or fecha_token > ahora
+                or ahora >= fecha_token + timedelta(hours=1)
+            ):
+                return Response(
+                    {
+                        "error": (
+                            "El enlace ha expirado o no es válido. "
+                            "Solicita uno nuevo."
+                        ),
+                        "code": "RESET_LINK_EXPIRED",
+                    },
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+
+            user.set_password(new_password)
+            user.reset_token = None
+            user.reset_token_created_at = None
+
+            user.save(update_fields=[
+                "password",
+                "reset_token",
+                "reset_token_created_at",
+            ])
+
+            return Response({'message': 'Contraseña actualizada correctamente.'})
 
 def get_resumen_daf_interno():
     """

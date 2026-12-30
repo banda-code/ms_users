@@ -1,0 +1,20 @@
+
+ARMADA BOLIVIANA
+SISTEMA DE PAGOS EN LÍNEA
+
+Hola {{ nombre }},
+
+Bienvenido al Sistema de Pagos en Línea
+de la Armada Boliviana.
+
+Para activar tu cuenta, ingresa al siguiente enlace:
+
+{{ enlace }}
+
+Si no solicitaste esta cuenta, ignora este mensaje.
+
+Por seguridad, no compartas el enlace de activación.
+
+Atentamente,
+Sistema de Pagos en Línea
+Armada Boliviana

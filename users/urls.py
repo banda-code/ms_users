@@ -19,9 +19,12 @@ from .views import (
     PagosPorDepartamentoIdView,
 )
 
+from .activation_resend import ReenviarActivacionView
+
 urlpatterns = [
     # Públicas
     path('register/', RegisterView.as_view(), name='register'),
+    path('reenviar-activacion/', ReenviarActivacionView.as_view(), name='reenviar-activacion'),
     path('login/', LoginView.as_view(), name='login'),
     path('token/refresh/', TokenRefreshView.as_view(), name='token-refresh'),
 

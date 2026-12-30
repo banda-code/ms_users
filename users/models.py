@@ -31,6 +31,13 @@ class User(AbstractUser):
 
     activation_token = models.CharField(max_length=100, null=True, blank=True)
     reset_token      = models.CharField(max_length=100, null=True, blank=True)
+    activation_token_created_at = models.DateTimeField(
+        null=True, blank=True
+    )
+    reset_token_created_at = models.DateTimeField(
+        null=True, blank=True
+    )
+
 
     groups = models.ManyToManyField(
         'auth.Group',

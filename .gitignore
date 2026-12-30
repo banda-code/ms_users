@@ -267,3 +267,12 @@ pyrightconfig.json
 # End of https://www.toptal.com/developers/gitignore/api/python,django
 
 staticfiles
+# Respaldos locales y credenciales
+*.bak
+*.bak_*
+*.bak-*
+*.backup
+*.dump
+.env
+.env.*
+!.env.example
